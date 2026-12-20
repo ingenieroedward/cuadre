@@ -52,7 +52,11 @@ Cada persona cambia su clave en **Yo → Mi cuenta**. El administrador restablec
 - El lector es genérico más reglas de Nu (cuenta y tarjeta). Para otros bancos, edita `lector.py`.
 
 ## Asesor con cualquier IA (MCP)
-Cuadre expone un servidor MCP remoto (Streamable HTTP, solo lectura) en `/mcp/<token>` (o `/mcp` con `Authorization: Bearer <token>`).
-El enlace personal está en **Conectar → Conectar una IA como asesor**. Se puede regenerar para invalidar el anterior.
-Herramientas: `resumen_financiero`, `saldos_cuentas`, `movimientos`, `gastos_por_categoria`, `deudas_y_tarjetas`, `agenda`, `disponible_diario`.
-Variables opcionales: `MCP_ESCRITURA=1` (añade `registrar_movimiento`) y `MCP_NOMBRES=1` (no recortar los nombres de terceros en las transferencias).
+Cuadre expone un servidor MCP remoto (Streamable HTTP) en `/mcp/<token>` (o `/mcp` con `Authorization: Bearer <token>`).
+El enlace personal está en **Más → Conectar con una IA**. Se puede regenerar para invalidar el anterior.
+
+- **Lectura (siempre):** `resumen_financiero`, `saldos_cuentas`, `movimientos`, `gastos_por_categoria`, `deudas_y_tarjetas`, `agenda`, `disponible_diario`.
+- **Escritura (opcional):** se activa con un botón en esa misma pantalla (o con `MCP_ESCRITURA=1`). Añade `registrar_movimiento`, `registrar_traslado`,
+  `registrar_pago_tarjeta`, `cambiar_categoria`, `borrar_movimiento` (solo lo anotado a mano o por la IA), `ajustar_saldo`, `agregar_evento_agenda` y
+  `agregar_ingreso_fijo`. Cada cambio queda en un registro visible en la pantalla y los movimientos de la IA llevan la etiqueta «IA».
+- `MCP_NOMBRES=1` entrega los nombres completos de terceros en las transferencias (por defecto solo el primer nombre).

@@ -188,6 +188,7 @@ def init():
     CREATE TABLE IF NOT EXISTS presupuestos(id INTEGER PRIMARY KEY, categoria TEXT UNIQUE, limite REAL);
     CREATE TABLE IF NOT EXISTS avisos_log(clave TEXT PRIMARY KEY, creado TEXT);
     CREATE TABLE IF NOT EXISTS config(clave TEXT PRIMARY KEY, valor TEXT);
+    CREATE TABLE IF NOT EXISTS mcp_log(id INTEGER PRIMARY KEY, creado TEXT, user_id INTEGER, herramienta TEXT, args TEXT, resultado TEXT, ok INTEGER);
     CREATE TABLE IF NOT EXISTS saldos(id INTEGER PRIMARY KEY, user_id INTEGER, banco TEXT, fecha TEXT, saldo REAL,
         corte_id INTEGER, fuente TEXT, UNIQUE(user_id,banco,fecha,fuente));
     CREATE TABLE IF NOT EXISTS deudas(id INTEGER PRIMARY KEY, user_id INTEGER, nombre TEXT, tipo TEXT, direccion TEXT DEFAULT 'debo',
@@ -1256,6 +1257,15 @@ def mcp_token_de(c, user_id, nuevo=False):
     return r["mcp_token"]
 
 
+@app.post("/conectar/mcp/escritura")
+def mcp_escritura(request: Request, activar: str = Form("")):
+    user(request)
+    c = db()
+    c.execute("INSERT OR REPLACE INTO config(clave,valor) VALUES('mcp_escritura',?)", ("1" if activar == "1" else "0",))
+    c.commit(); c.close()
+    return volver(request, "/conectar#mcp", msg="La IA ahora puede registrar y corregir datos" if activar == "1" else "La IA volvió a ser de solo lectura")
+
+
 @app.post("/conectar/mcp/regenerar")
 def regenerar_mcp(request: Request):
     u = user(request)
@@ -1278,7 +1288,9 @@ async def _mcp(request: Request, token: str):
         cuerpo = await request.json()
     except ValueError:
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "JSON inválido"}}, status_code=400)
-    ayudas = {"EXC": EXC, "cargar_deudas": cargar_deudas, "cargar_tarjetas": cargar_tarjetas}
+    c = db(); escritura = mcp_server.escritura_activa(c); c.close()
+    ayudas = {"EXC": EXC, "cargar_deudas": cargar_deudas, "cargar_tarjetas": cargar_tarjetas, "escritura": escritura,
+              "lista_cuentas": lista_cuentas, "CATEGORIAS": CATEGORIAS, "abonado_tarjeta": abonado_tarjeta}
     if isinstance(cuerpo, list):
         resp = [r for r in (await run_in_threadpool(mcp_server.procesar, m, db, u, ayudas) for m in cuerpo) if r is not None]
         return JSONResponse(resp) if resp else Response(status_code=202)
@@ -1301,7 +1313,8 @@ async def mcp_url(request: Request, token: str):
 def conectar(request: Request):
     u = user(request)
     c = db()
-    d = dict(token=captura.token_de(c, u["id"]), mcp_token=mcp_token_de(c, u["id"]), mcp_escritura=mcp_server.ESCRITURA,
+    d = dict(token=captura.token_de(c, u["id"]), mcp_token=mcp_token_de(c, u["id"]), mcp_escritura=mcp_server.escritura_activa(c), mcp_forzada=mcp_server.ESCRITURA,
+             mcp_log=c.execute("SELECT l.*, u.nombre FROM mcp_log l LEFT JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 12").fetchall(),
              revisar=c.execute("SELECT * FROM capturas WHERE estado='por_revisar' ORDER BY id DESC LIMIT 20").fetchall(),
              recientes_c=c.execute("""SELECT k.*, u.nombre FROM capturas k JOIN users u ON u.id=k.user_id
                 WHERE k.estado IN ('creado','por_revisar','ignorado') ORDER BY k.id DESC LIMIT 10""").fetchall(),
@@ -1420,7 +1433,7 @@ def cargar_deudas(c):
 def abonado_tarjeta(c, t):
     """Lo ya abonado a mano a esa tarjeta en este ciclo (después del corte, o los 30 días anteriores al límite)."""
     desde = (t["corte"] if "corte" in t.keys() and t["corte"] else (date.fromisoformat(t["fecha_limite"]) - timedelta(days=30)).isoformat())
-    r = c.execute("""SELECT COALESCE(SUM(-monto),0) v FROM movs WHERE user_id=? AND categoria='Pago de tarjeta' AND fuente='manual'
+    r = c.execute("""SELECT COALESCE(SUM(-monto),0) v FROM movs WHERE user_id=? AND categoria='Pago de tarjeta' AND fuente IN ('manual','mcp')
         AND descripcion LIKE ? AND fecha>=?""", (t["user_id"], f"Pagaste tu tarjeta {t['banco']}%", desde)).fetchone()
     return r["v"]
 

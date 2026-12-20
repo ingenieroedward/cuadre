@@ -10,7 +10,7 @@
 <form method="post" action="/capturas/{{k.id}}/descartar"><button class="ghost del" title="Descartar">{{ico('x',17)}}</button></form></div>{% endfor %}</div>{% endif %}
 
 <div class="card" id="mcp"><div class="hd"><h2>{{ico('zap',19)}}Conectar una IA como asesor (MCP)</h2></div>
-<p class="sub">Con este enlace, ChatGPT, Claude u otra IA que soporte «MCP remoto» puede consultar tus finanzas de Cuadre y asesorarte con tus cifras reales. Es <b>solo lectura</b>{% if mcp_escritura %} (el registro de movimientos está activado en este servidor){% endif %}: no puede cambiar ni borrar nada.</p>
+<p class="sub">Con este enlace, ChatGPT, Claude u otra IA que soporte «MCP remoto» puede consultar tus finanzas de Cuadre y asesorarte con tus cifras reales. {% if mcp_escritura %}Ahora mismo la IA <b>puede registrar y corregir datos</b> (abajo ves todo lo que hace).{% else %}Ahora mismo es <b>solo lectura</b>: no puede cambiar ni borrar nada.{% endif %}</p>
 <label class="f">Enlace del servidor MCP<input readonly value="{{mcp_base}}/mcp/{{mcp_token}}" onclick="this.select()" style="font-size:13px"></label>
 <button class="soft" type="button" onclick="navigator.clipboard.writeText('{{mcp_base}}/mcp/{{mcp_token}}');this.textContent='Copiado'">Copiar enlace</button>
 <details class="how" style="margin-top:10px"><summary>{{ico('info',17)}}Cómo agregarlo</summary>
@@ -18,6 +18,11 @@
 <div class="step"><b class="k">2</b><div><b>Claude</b><div class="sub">Ajustes → Conectores → Agregar conector personalizado. Pega el enlace como URL del servidor remoto y déjalo sin autenticación.</div></div></div>
 <div class="step"><b class="k">3</b><div><b>Otros clientes</b><div class="sub">Si permiten cabeceras, usa la URL <code>{{mcp_base}}/mcp</code> con la cabecera <code>Authorization: Bearer {{mcp_token}}</code>.</div></div></div></div></details>
 <p class="sub" style="margin-top:10px"><b>Trátalo como una clave:</b> quien tenga el enlace puede leer tus finanzas. Lo que la IA consulte se envía a su empresa (OpenAI, Anthropic…). Por privacidad, en las transferencias solo se entrega el primer nombre de la otra persona.</p>
+<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--ln)"><b>Permitir que la IA actualice datos</b>
+<p class="sub">Con esto activado puede registrar gastos e ingresos, traslados entre cuentas, pagos de tarjeta, corregir categorías, borrar lo que se anotó a mano, ajustar saldos y agregar eventos o ingresos fijos. No puede tocar lo que vino de un extracto ni borrar cuentas, deudas o usuarios. Cada cambio queda en el registro de abajo.</p>
+{% if mcp_forzada %}<p class="sub"><b>Activado por el servidor</b> (variable MCP_ESCRITURA).</p>{% else %}<form method="post" action="/conectar/mcp/escritura"><input type="hidden" name="activar" value="{{'0' if mcp_escritura else '1'}}"><button class="{{'line' if mcp_escritura else ''}}">{{'Volver a solo lectura' if mcp_escritura else 'Activar escritura'}}</button></form>{% endif %}</div>
+{% if mcp_log %}<details class="how" style="margin-top:10px"><summary>{{ico('clock',17)}}Lo que ha hecho la IA ({{mcp_log|length}} últimos)</summary>
+{% for l in mcp_log %}<div class="li"><span class="chip s" style="--c:{{'#0d9b6a' if l.ok else '#dc3a52'}}">{{ico('check' if l.ok else 'alert',16)}}</span><div class="t"><b>{{l.herramienta}}</b><small style="white-space:normal">{{l.creado}} · {{l.resultado[:160]}}</small></div></div>{% endfor %}</details>{% endif %}
 <form method="post" action="/conectar/mcp/regenerar" onsubmit="return confirm('El enlace anterior dejará de funcionar. ¿Generar uno nuevo?')"><button class="ghost">Generar enlace nuevo (invalida el anterior)</button></form></div>
 <div class="g2">
 <div class="card"><div class="hd"><h2>{{ico('lock',19)}}Tu enlace personal</h2></div>

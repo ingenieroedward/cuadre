@@ -1,9 +1,11 @@
 """Servidor MCP de Cuadre (Streamable HTTP, sin estado): deja que una IA (ChatGPT, Claude, etc.) consulte las finanzas de la familia
 y actúe como asesor. Por defecto es de SOLO LECTURA; registrar movimientos exige MCP_ESCRITURA=1.
 Protocolo: JSON-RPC 2.0 sobre POST. Autenticación: token propio del MCP (no el de captura), por cabecera Bearer o dentro de la URL."""
+import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from datetime import date, timedelta
 
@@ -15,13 +17,21 @@ import metas
 import saldos
 
 VERSIONES = ("2025-06-18", "2025-03-26", "2024-11-05")
-ESCRITURA = os.environ.get("MCP_ESCRITURA", "0") == "1"
+ESCRITURA = os.environ.get("MCP_ESCRITURA", "0") == "1"      # fuerza la escritura aunque no se active en la app
+TOPE_MONTO = 100_000_000
 NOMBRES = os.environ.get("MCP_NOMBRES", "0") == "1"      # por defecto se oculta el apellido de las personas en las transferencias
+
+def escritura_activa(c):
+    r = c.execute("SELECT valor FROM config WHERE clave='mcp_escritura'").fetchone()
+    return ESCRITURA or bool(r and r["valor"] == "1")
+
 
 INSTRUCCIONES = (
     "Eres asesor financiero de una familia colombiana que usa Cuadre. Los valores están en pesos colombianos (COP). "
     "Empieza por resumen_financiero y pide más detalle solo si lo necesitas. Sé concreto, no inventes cifras y no des garantías: "
-    "recomienda y explica el porqué. Los traslados entre cuentas propias y los pagos de tarjeta no son ingresos ni gastos."
+    "recomienda y explica el porqué. Los traslados entre cuentas propias y los pagos de tarjeta no son ingresos ni gastos. "
+    "Si hay herramientas de escritura, úsalas solo cuando la persona te lo pida de forma explícita, confirma montos y cuentas antes de registrar, "
+    "y nunca repitas un registro que ya hiciste."
 )
 
 _ULTIMOS = {}      # token -> [instantes], límite de pedidos por minuto
@@ -82,10 +92,10 @@ def t_movimientos(c, u, a, h):
     elif a.get("tipo") == "ingreso":
         w.append("m.monto>0")
     lim = max(1, min(int(a.get("limite") or 50), 200))
-    rows = c.execute(f"""SELECT m.fecha,m.banco,m.descripcion,m.monto,m.categoria,m.estado,u.nombre FROM movs m JOIN users u ON u.id=m.user_id
+    rows = c.execute(f"""SELECT m.id,m.fecha,m.banco,m.descripcion,m.monto,m.categoria,m.estado,m.fuente,u.nombre FROM movs m JOIN users u ON u.id=m.user_id
         WHERE {' AND '.join(w)} ORDER BY m.fecha DESC, m.id DESC LIMIT ?""", p + [lim]).fetchall()
     return {"nota": "Las categorías «Traslado propio» y «Pago de tarjeta» no cuentan como ingreso ni gasto.",
-            "movimientos": [{"fecha": r["fecha"], "cuenta": r["banco"], "persona": r["nombre"], "descripcion": _ocultar(r["descripcion"]),
+            "movimientos": [{"id": r["id"], "fecha": r["fecha"], "cuenta": r["banco"], "persona": r["nombre"], "descripcion": _ocultar(r["descripcion"]),
                              "monto": _r(r["monto"]), "categoria": r["categoria"], "estado": r["estado"]} for r in rows]}
 
 
@@ -140,20 +150,177 @@ def t_disponible(c, u, a, h):
             "estado": d["estado"]}
 
 
+# ---------- herramientas de escritura (solo si la persona las activa en Conectar) ----------
+def _num(v, nombre):
+    try:
+        x = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else captura.numero_es(str(v))
+    except (TypeError, ValueError):
+        raise ValueError(f"{nombre} debe ser un número en pesos")
+    if x <= 0:
+        raise ValueError(f"{nombre} debe ser positivo y mayor a cero (el tipo indica si es gasto o ingreso)")
+    if x > TOPE_MONTO:
+        raise ValueError(f"{nombre} supera el tope de ${TOPE_MONTO:,.0f} por seguridad".replace(",", "."))
+    return x
+
+
+def _fecha(v):
+    return v if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v or "")) else date.today().isoformat()
+
+
+def _cuenta(c, u, texto, h, destino=False):
+    """'Nequi', 'efectivo', 'Tarjeta Nu', 'Nequi · Vanesa' -> (id_usuario, nombre). Por defecto, cuentas de quien usa el token."""
+    todas = h["lista_cuentas"](c)
+    t = (texto or "Efectivo").strip().lower()
+    dueno = None
+    if "·" in t:
+        t, dueno = [x.strip() for x in t.split("·", 1)]
+    cand = [x for x in todas if x["nombre"].lower() == t]
+    if dueno:
+        cand = [x for x in cand if x["label"].split("·")[-1].strip().lower().startswith(dueno)]
+    propias = [x for x in cand if x["user_id"] == u["id"]]
+    if len(propias) == 1 and not dueno:
+        cand = propias
+    if len(cand) != 1:
+        validas = ", ".join(x["label"] for x in todas)
+        raise ValueError(f"No identifiqué la cuenta «{texto}». Cuentas disponibles: {validas}")
+    x = cand[0]
+    if x["user_id"] != u["id"] and not destino:
+        raise ValueError("Solo puedes usar tus propias cuentas aquí (las de otra persona solo como destino de un traslado).")
+    return x["user_id"], x["nombre"]
+
+
+def _hash(prefijo):
+    return hashlib.sha256(f"{prefijo}{secrets.token_hex(8)}".encode()).hexdigest()
+
+
 def t_registrar(c, u, a, h):
-    if not ESCRITURA:
-        raise ValueError("El registro de movimientos está desactivado en este servidor (MCP_ESCRITURA).")
     tipo = a.get("tipo")
     if tipo not in ("gasto", "ingreso"):
         raise ValueError("tipo debe ser 'gasto' o 'ingreso'")
-    monto = abs(float(a.get("monto")))
-    if monto <= 0:
-        raise ValueError("monto debe ser mayor a cero")
+    monto = _num(a.get("monto"), "monto")
+    persona, banco = _cuenta(c, u, a.get("cuenta") or "Efectivo", h)
+    fecha = _fecha(a.get("fecha"))
+    desc = str(a.get("descripcion") or tipo.capitalize()).strip()[:120]
     reglas = [(r["kw"], r["categoria"]) for r in c.execute("SELECT kw,categoria FROM reglas")]
-    fecha = a.get("fecha") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(a.get("fecha") or "")) else date.today().isoformat()
-    captura.insertar(c, u["id"], tipo, monto, str(a.get("descripcion") or tipo.capitalize())[:120], fecha, str(a.get("cuenta") or "Efectivo")[:40], "mcp", reglas)
+    cat = a.get("categoria") if a.get("categoria") in h["CATEGORIAS"] else lector.categoria(desc, reglas)
+    firmado = monto if tipo == "ingreso" else -monto
+    ya = c.execute("""SELECT id FROM movs WHERE user_id=? AND banco=? AND fecha=? AND descripcion=? AND monto=? AND fuente='mcp'
+        ORDER BY id DESC LIMIT 1""", (persona, banco, fecha, desc, firmado)).fetchone()
+    if ya:
+        return {"ok": True, "id": ya["id"], "mensaje": "Ese movimiento ya estaba registrado (no se duplicó)."}
+    cur = c.execute("""INSERT INTO movs(user_id,banco,fecha,descripcion,monto,categoria,origen,hash,estado,fuente) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (persona, banco, fecha, desc, firmado, cat, "manual", _hash("mcp"), "confirmado" if banco == "Efectivo" else "provisional", "mcp"))
     c.commit()
-    return {"ok": True, "mensaje": f"{tipo.capitalize()} de {monto:,.0f} registrado como pendiente de extracto."}
+    return {"ok": True, "id": cur.lastrowid, "categoria": cat,
+            "mensaje": f"{tipo.capitalize()} de ${monto:,.0f} en {banco} registrado" + ("" if banco == "Efectivo" else "; queda pendiente hasta que llegue el extracto.")}
+
+
+def t_traslado(c, u, a, h):
+    monto = _num(a.get("monto"), "monto")
+    p1, b1 = _cuenta(c, u, a.get("desde"), h)
+    p2, b2 = _cuenta(c, u, a.get("hacia"), h, destino=True)
+    if (p1, b1) == (p2, b2):
+        raise ValueError("Elige dos cuentas distintas.")
+    fecha = _fecha(a.get("fecha"))
+    nombres = {r["id"]: r["nombre"] for r in c.execute("SELECT id,nombre FROM users")}
+    otro = p1 != p2
+    for pers, banco, m_, texto in ((p1, b1, -monto, f"Traslado a {b2}" + (f" ({nombres.get(p2, '')})" if otro else "")),
+                                   (p2, b2, monto, f"Traslado desde {b1}" + (f" ({nombres.get(p1, '')})" if otro else ""))):
+        c.execute("""INSERT INTO movs(user_id,banco,fecha,descripcion,monto,categoria,origen,hash,estado,fuente) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                  (pers, banco, fecha, texto, m_, "Traslado propio", "manual", _hash("mcp"), "confirmado" if banco == "Efectivo" else "provisional", "mcp"))
+    c.commit()
+    return {"ok": True, "mensaje": f"Traslado de ${monto:,.0f} de {b1} a {b2} registrado (no cuenta como ingreso ni gasto)."}
+
+
+def t_pago_tarjeta(c, u, a, h):
+    monto = _num(a.get("monto"), "monto")
+    banco_t = str(a.get("tarjeta") or "").strip().lower()
+    filas = c.execute("""SELECT p.* FROM pagos_tarjeta p WHERE p.user_id=? AND p.id=(SELECT id FROM pagos_tarjeta x WHERE x.user_id=p.user_id AND x.banco=p.banco
+        ORDER BY x.fecha_limite DESC, x.id DESC LIMIT 1)""", (u["id"],)).fetchall()
+    filas = [f for f in filas if not banco_t or banco_t in f["banco"].lower()]
+    if len(filas) != 1:
+        raise ValueError("No identifiqué la tarjeta" + (": " + ", ".join(f["banco"] for f in filas) if filas else " (no hay extracto de tarjeta cargado)."))
+    t = filas[0]
+    persona, banco = _cuenta(c, u, a.get("desde") or "Nu", h)
+    fecha = _fecha(a.get("fecha"))
+    c.execute("""INSERT INTO movs(user_id,banco,fecha,descripcion,monto,categoria,origen,hash,estado,fuente) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+              (persona, banco, fecha, f"Pagaste tu tarjeta {t['banco']}", -monto, "Pago de tarjeta", "manual", _hash("mcp"),
+               "confirmado" if banco == "Efectivo" else "provisional", "mcp"))
+    total = h["abonado_tarjeta"](c, t)
+    cubierto = total + 0.5 >= (t["pago_minimo"] or 0)
+    if cubierto:
+        c.execute("UPDATE pagos_tarjeta SET pagado=1 WHERE id=?", (t["id"],))
+    c.commit()
+    falta_min, falta_tot = max((t["pago_minimo"] or 0) - total, 0), max((t["a_pagar"] or 0) - total, 0)
+    return {"ok": True, "abonado_en_el_ciclo": _r(total), "tarjeta_al_dia": cubierto, "falta_para_el_minimo": _r(falta_min),
+            "falta_para_no_pagar_intereses": _r(falta_tot), "fecha_limite": t["fecha_limite"]}
+
+
+def t_categoria(c, u, a, h):
+    cat = a.get("categoria")
+    if cat not in h["CATEGORIAS"]:
+        raise ValueError("Categoría no válida. Opciones: " + ", ".join(h["CATEGORIAS"]))
+    r = c.execute("SELECT id,descripcion FROM movs WHERE id=?", (int(a.get("id") or 0),)).fetchone()
+    if not r:
+        raise ValueError("No existe un movimiento con ese id (usa la herramienta movimientos para ver los ids).")
+    c.execute("UPDATE movs SET categoria=? WHERE id=?", (cat, r["id"]))
+    c.commit()
+    return {"ok": True, "mensaje": f"«{r['descripcion']}» ahora es {cat}."}
+
+
+def t_borrar(c, u, a, h):
+    r = c.execute("SELECT id,descripcion,monto,fuente FROM movs WHERE id=?", (int(a.get("id") or 0),)).fetchone()
+    if not r:
+        raise ValueError("No existe un movimiento con ese id.")
+    if r["fuente"] not in ("manual", "mcp"):
+        raise ValueError("Solo se pueden borrar movimientos anotados a mano o por la IA; los que vienen de un extracto no.")
+    c.execute("DELETE FROM movs WHERE id=?", (r["id"],))
+    c.commit()
+    return {"ok": True, "mensaje": f"Borré «{r['descripcion']}» (${abs(r['monto']):,.0f})."}
+
+
+def t_saldo(c, u, a, h):
+    import avisos
+    persona, banco = _cuenta(c, u, a.get("cuenta"), h)
+    valor = float(a.get("saldo"))
+    if valor < 0 or valor > TOPE_MONTO:
+        raise ValueError("saldo fuera de rango")
+    corte = c.execute("SELECT COALESCE(MAX(id),0) m FROM movs").fetchone()["m"]
+    saldos.guardar(c, persona, banco, avisos.ahora().date().isoformat(), valor, corte, "manual")
+    c.commit()
+    return {"ok": True, "mensaje": f"Saldo de {banco} fijado en ${valor:,.2f} (desde hoy se le suman los movimientos nuevos)."}
+
+
+def t_evento(c, u, a, h):
+    titulo = str(a.get("titulo") or "").strip()[:80]
+    if not titulo:
+        raise ValueError("Falta el título.")
+    try:
+        f = date.fromisoformat(str(a.get("fecha")))
+    except ValueError:
+        raise ValueError("fecha debe ser AAAA-MM-DD")
+    monto = _num(a["monto"], "monto") if a.get("monto") else None
+    rep = a.get("repite") if a.get("repite") in ("no", "mensual", "anual") else "no"
+    antes = max(0, min(int(a.get("avisar_dias_antes", 1)), 15))
+    c.execute("INSERT INTO recordatorios(titulo,dia,antes,para,fecha,monto,repite) VALUES(?,?,?,?,?,?,?)", (titulo, f.day, antes, u["id"], f.isoformat(), monto, rep))
+    c.commit()
+    return {"ok": True, "mensaje": f"«{titulo}» agregado a la agenda ({f.isoformat()}, {rep})."}
+
+
+def t_ingreso_fijo(c, u, a, h):
+    nombre = str(a.get("nombre") or "").strip()[:60]
+    if not nombre:
+        raise ValueError("Falta el nombre (por ejemplo «Sueldo»).")
+    monto = _num(a.get("monto"), "monto")
+    dia = int(a.get("dia"))
+    if not 1 <= dia <= 31:
+        raise ValueError("dia debe estar entre 1 y 31")
+    persona, banco = _cuenta(c, u, a.get("cuenta") or "Nu", h)
+    if c.execute("SELECT 1 FROM ingresos_fijos WHERE user_id=? AND nombre=? AND dia=? AND monto=? AND activo=1", (persona, nombre, dia, monto)).fetchone():
+        return {"ok": True, "mensaje": "Ese ingreso fijo ya existía (no se duplicó)."}
+    c.execute("INSERT INTO ingresos_fijos(user_id,nombre,monto,dia,banco) VALUES(?,?,?,?,?)", (persona, nombre, monto, dia, banco))
+    c.commit()
+    return {"ok": True, "mensaje": f"Ingreso fijo «{nombre}» de ${monto:,.0f} el día {dia}, llega a {banco}."}
 
 
 def _tool(nombre, desc, props=None, req=None, solo_lectura=True):
@@ -177,11 +344,49 @@ HERRAMIENTAS = {
                                {"dias": {"type": "integer", "description": "Ventana en días (7 a 180, por defecto 45)."}})),
     "disponible_diario": (t_disponible, _tool("disponible_diario", "Cuánto puede gastar la familia por día hasta fin de mes sin quedarse corta en los pagos que vienen.")),
 }
-if ESCRITURA:
-    HERRAMIENTAS["registrar_movimiento"] = (t_registrar, _tool("registrar_movimiento", "Registra un gasto o ingreso a nombre del usuario (queda pendiente hasta el extracto).", {
-        "tipo": {"type": "string", "enum": ["gasto", "ingreso"]}, "monto": {"type": "number", "description": "En pesos, positivo."},
-        "descripcion": {"type": "string"}, "cuenta": {"type": "string", "description": "Nu, Nequi, Daviplata o Efectivo."},
-        "fecha": {"type": "string", "description": "AAAA-MM-DD"}}, ["tipo", "monto"], solo_lectura=False))
+_CUENTA = {"type": "string", "description": "Nu, Nequi, Daviplata, Efectivo o Tarjeta Nu. Para cuentas de otra persona: «Nequi · Vanesa»."}
+ESCRIBIR = {
+    "registrar_movimiento": (t_registrar, _tool("registrar_movimiento", "Registra un gasto o ingreso en una cuenta del usuario (pendiente hasta el extracto). "
+        "Para compras con la tarjeta de crédito usa la cuenta «Tarjeta Nu». No lo uses para pagos de tarjeta ni traslados.", {
+        "tipo": {"type": "string", "enum": ["gasto", "ingreso"]}, "monto": {"type": "number", "description": "Pesos, positivo."},
+        "descripcion": {"type": "string"}, "cuenta": _CUENTA, "categoria": {"type": "string", "description": "Opcional; si no, se deduce."},
+        "fecha": {"type": "string", "description": "AAAA-MM-DD (por defecto hoy)."}}, ["tipo", "monto"], solo_lectura=False)),
+    "registrar_traslado": (t_traslado, _tool("registrar_traslado", "Mueve plata entre dos cuentas (p. ej. Nequi → Nu, o un retiro hacia Efectivo). No cuenta como ingreso ni gasto.", {
+        "monto": {"type": "number"}, "desde": _CUENTA, "hacia": _CUENTA, "fecha": {"type": "string"}}, ["monto", "desde", "hacia"], solo_lectura=False)),
+    "registrar_pago_tarjeta": (t_pago_tarjeta, _tool("registrar_pago_tarjeta", "Registra un pago o abono a la tarjeta de crédito: baja el saldo de la cuenta de origen "
+        "y suma al pago del ciclo (queda al día al llegar al mínimo).", {
+        "monto": {"type": "number"}, "desde": _CUENTA, "tarjeta": {"type": "string", "description": "Opcional, p. ej. Nu."}, "fecha": {"type": "string"}}, ["monto"], solo_lectura=False)),
+    "cambiar_categoria": (t_categoria, _tool("cambiar_categoria", "Cambia la categoría de un movimiento (usa su id de la herramienta movimientos).", {
+        "id": {"type": "integer"}, "categoria": {"type": "string"}}, ["id", "categoria"], solo_lectura=False)),
+    "borrar_movimiento": (t_borrar, _tool("borrar_movimiento", "Borra un movimiento anotado a mano o por la IA (no los de extractos). Úsalo solo para corregir errores.", {
+        "id": {"type": "integer"}}, ["id"], solo_lectura=False)),
+    "ajustar_saldo": (t_saldo, _tool("ajustar_saldo", "Fija el saldo real de una cuenta (el que se ve en la app del banco). Desde ahí se suman los movimientos nuevos.", {
+        "cuenta": _CUENTA, "saldo": {"type": "number"}}, ["cuenta", "saldo"], solo_lectura=False)),
+    "agregar_evento_agenda": (t_evento, _tool("agregar_evento_agenda", "Agrega un pago o recordatorio a la agenda, con aviso push.", {
+        "titulo": {"type": "string"}, "fecha": {"type": "string", "description": "AAAA-MM-DD"}, "monto": {"type": "number"},
+        "repite": {"type": "string", "enum": ["no", "mensual", "anual"]}, "avisar_dias_antes": {"type": "integer"}}, ["titulo", "fecha"], solo_lectura=False)),
+    "agregar_ingreso_fijo": (t_ingreso_fijo, _tool("agregar_ingreso_fijo", "Registra un ingreso fijo mensual (sueldo, quincena) para proyectar el flujo de caja.", {
+        "nombre": {"type": "string"}, "monto": {"type": "number"}, "dia": {"type": "integer", "description": "Día del mes (1-31)."}, "cuenta": _CUENTA},
+        ["nombre", "monto", "dia"], solo_lectura=False)),
+}
+_ESCRITURAS = {}      # usuario -> instantes (límite de escrituras)
+
+
+def _escribe_demasiado(uid, maximo=40, ventana=600):
+    ahora = time.time()
+    v = [t for t in _ESCRITURAS.get(uid, []) if ahora - t < ventana]
+    v.append(ahora)
+    _ESCRITURAS[uid] = v
+    return len(v) > maximo
+
+
+def _log(c, uid, nombre, args, texto, ok):
+    try:
+        c.execute("INSERT INTO mcp_log(creado,user_id,herramienta,args,resultado,ok) VALUES(?,?,?,?,?,?)",
+                  (time.strftime("%Y-%m-%d %H:%M:%S"), uid, nombre, json.dumps(args, ensure_ascii=False)[:400], str(texto)[:300], 1 if ok else 0))
+        c.commit()
+    except Exception:
+        pass
 
 
 def _resp(i, resultado=None, error=None):
@@ -207,17 +412,27 @@ def procesar(msg, db, usuario, helpers):
     if metodo == "ping":
         return _resp(i, {})
     if metodo == "tools/list":
-        return _resp(i, {"tools": [t for _, t in HERRAMIENTAS.values()]})
+        return _resp(i, {"tools": [t for _, t in HERRAMIENTAS.values()] + ([t for _, t in ESCRIBIR.values()] if helpers.get("escritura") else [])})
     if metodo == "tools/call":
         nombre, args = p.get("name"), p.get("arguments") or {}
-        if nombre not in HERRAMIENTAS:
+        args = args if isinstance(args, dict) else {}
+        escribe = nombre in ESCRIBIR
+        if nombre not in HERRAMIENTAS and not escribe:
             return _resp(i, error={"code": -32602, "message": f"Herramienta desconocida: {nombre}"})
+        if escribe and not helpers.get("escritura"):
+            return _resp(i, {"content": [{"type": "text", "text": "La escritura está desactivada. La persona puede activarla en Cuadre → Conectar con una IA."}], "isError": True})
+        if escribe and _escribe_demasiado(usuario["id"]):
+            return _resp(i, {"content": [{"type": "text", "text": "Demasiadas escrituras seguidas; espera unos minutos."}], "isError": True})
         c = db()
         try:
-            datos = HERRAMIENTAS[nombre][0](c, usuario, args if isinstance(args, dict) else {}, helpers)
+            datos = (ESCRIBIR[nombre][0] if escribe else HERRAMIENTAS[nombre][0])(c, usuario, args, helpers)
             texto = datos if isinstance(datos, str) else json.dumps(datos, ensure_ascii=False)
+            if escribe:
+                _log(c, usuario["id"], nombre, args, texto, True)
             return _resp(i, {"content": [{"type": "text", "text": texto}], "isError": False})
         except Exception as e:                       # el error se devuelve a la IA para que pueda corregir su llamada
+            if escribe:
+                _log(c, usuario["id"], nombre, args, f"Error: {e}", False)
             return _resp(i, {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True})
         finally:
             c.close()
