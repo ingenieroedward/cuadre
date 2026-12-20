@@ -56,7 +56,10 @@ Cuadre expone un servidor MCP remoto (Streamable HTTP) en `/mcp/<token>` (o `/mc
 El enlace personal está en **Más → Conectar con una IA**. Se puede regenerar para invalidar el anterior.
 
 - **Lectura (siempre):** `resumen_financiero`, `saldos_cuentas`, `movimientos`, `gastos_por_categoria`, `deudas_y_tarjetas`, `agenda`, `disponible_diario`.
-- **Escritura (opcional):** se activa con un botón en esa misma pantalla (o con `MCP_ESCRITURA=1`). Añade `registrar_movimiento`, `registrar_traslado`,
-  `registrar_pago_tarjeta`, `cambiar_categoria`, `borrar_movimiento` (solo lo anotado a mano o por la IA), `ajustar_saldo`, `agregar_evento_agenda` y
-  `agregar_ingreso_fijo`. Cada cambio queda en un registro visible en la pantalla y los movimientos de la IA llevan la etiqueta «IA».
+- **Registrar y corregir (nivel 1, opcional):** `registrar_movimiento`, `registrar_traslado`, `registrar_pago_tarjeta`, `cambiar_categoria`, `borrar_movimiento`
+  (solo lo anotado a mano o por la IA), `ajustar_saldo`, `agregar_evento_agenda`, `agregar_ingreso_fijo`.
+- **Control total (nivel 2, opcional):** `crear`, `actualizar` (también masivo), `borrar`, `deshacer`, `configurar` y `configurar_cajitas` sobre movimientos, cuentas,
+  deudas y sus pagos, metas, presupuestos, agenda, reglas, ingresos fijos, saldos y tarjeta; más `esquema` y `consultar` (lectura, siempre disponibles).
+  Nunca toca usuarios, claves, passkeys, tokens ni claves de API. Borrar exige `confirmar` y todo cambio guarda una foto para `deshacer` (también desde Conectar).
+- El nivel se elige con botones en **Conectar con una IA** (o `MCP_ESCRITURA=1|2` en el servidor). Cada cambio queda en un registro y los movimientos de la IA llevan «IA».
 - `MCP_NOMBRES=1` entrega los nombres completos de terceros en las transferencias (por defecto solo el primer nombre).

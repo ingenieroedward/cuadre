@@ -13,17 +13,21 @@ import agenda
 import asesor
 import captura
 import lector
+import mcp_total
 import metas
 import saldos
 
 VERSIONES = ("2025-06-18", "2025-03-26", "2024-11-05")
-ESCRITURA = os.environ.get("MCP_ESCRITURA", "0") == "1"      # fuerza la escritura aunque no se active en la app
+ESCRITURA = os.environ.get("MCP_ESCRITURA", "0") in ("1", "2")      # fuerza la escritura aunque no se active en la app
 TOPE_MONTO = 100_000_000
 NOMBRES = os.environ.get("MCP_NOMBRES", "0") == "1"      # por defecto se oculta el apellido de las personas en las transferencias
 
 def escritura_activa(c):
+    """Nivel de permiso de la IA: 0 solo lectura, 1 registrar y corregir, 2 control total."""
     r = c.execute("SELECT valor FROM config WHERE clave='mcp_escritura'").fetchone()
-    return ESCRITURA or bool(r and r["valor"] == "1")
+    nivel = int(r["valor"]) if r and r["valor"] in ("1", "2") else 0
+    forzado = int(os.environ.get("MCP_ESCRITURA", "0")) if os.environ.get("MCP_ESCRITURA", "0") in ("1", "2") else 0
+    return max(nivel, forzado)
 
 
 INSTRUCCIONES = (
@@ -31,7 +35,8 @@ INSTRUCCIONES = (
     "Empieza por resumen_financiero y pide más detalle solo si lo necesitas. Sé concreto, no inventes cifras y no des garantías: "
     "recomienda y explica el porqué. Los traslados entre cuentas propias y los pagos de tarjeta no son ingresos ni gastos. "
     "Si hay herramientas de escritura, úsalas solo cuando la persona te lo pida de forma explícita, confirma montos y cuentas antes de registrar, "
-    "y nunca repitas un registro que ya hiciste."
+    "y nunca repitas un registro que ya hiciste. Para borrar o cambiar muchas filas, primero consulta cuáles son, resume qué vas a hacer y pide confirmación. "
+    "Cada cambio devuelve un cambio_id: si te equivocas, usa deshacer."
 )
 
 _ULTIMOS = {}      # token -> [instantes], límite de pedidos por minuto
@@ -323,6 +328,14 @@ def t_ingreso_fijo(c, u, a, h):
     return {"ok": True, "mensaje": f"Ingreso fijo «{nombre}» de ${monto:,.0f} el día {dia}, llega a {banco}."}
 
 
+def t_esquema(c, u, a, h):
+    return mcp_total.esquema()
+
+
+def t_consultar(c, u, a, h):
+    return mcp_total.consultar(c, str(a.get("tabla") or ""), a.get("filtros"), a.get("columnas"), a.get("orden"), a.get("limite"), _ocultar)
+
+
 def _tool(nombre, desc, props=None, req=None, solo_lectura=True):
     return {"name": nombre, "description": desc,
             "inputSchema": {"type": "object", "properties": props or {}, **({"required": req} if req else {})},
@@ -342,6 +355,12 @@ HERRAMIENTAS = {
     "deudas_y_tarjetas": (t_deudas, _tool("deudas_y_tarjetas", "Créditos y tarjetas: saldo, cuotas, tasa E.A., fecha límite, pago mínimo, pago sin intereses y compras a cuotas.")),
     "agenda": (t_agenda, _tool("agenda", "Próximos pagos e ingresos esperados (cuotas, tarjeta, sueldos, metas).",
                                {"dias": {"type": "integer", "description": "Ventana en días (7 a 180, por defecto 45)."}})),
+    "esquema": (t_esquema, _tool("esquema", "Describe las tablas y columnas que se pueden consultar y modificar (tipos, valores válidos, obligatorias).")),
+    "consultar": (t_consultar, _tool("consultar", "Lee filas de una tabla (movs, cuentas, deudas, deuda_pagos, metas, meta_aportes, presupuestos, recordatorios, ingresos_fijos, "
+                                     "reglas, saldos, pagos_tarjeta, asesor_acciones) con sus ids. Filtros: {columna: valor}; sufijos >=, <=, >, <, != y ~ (contiene) en el nombre.", {
+        "tabla": {"type": "string"}, "filtros": {"type": "object", "description": 'Ej: {"fecha>=": "2026-11-01", "descripcion~": "netflix"}'},
+        "columnas": {"type": "array", "items": {"type": "string"}}, "orden": {"type": "string", "description": "Ej: 'fecha DESC'"},
+        "limite": {"type": "integer"}}, ["tabla"])),
     "disponible_diario": (t_disponible, _tool("disponible_diario", "Cuánto puede gastar la familia por día hasta fin de mes sin quedarse corta en los pagos que vienen.")),
 }
 _CUENTA = {"type": "string", "description": "Nu, Nequi, Daviplata, Efectivo o Tarjeta Nu. Para cuentas de otra persona: «Nequi · Vanesa»."}
@@ -369,6 +388,57 @@ ESCRIBIR = {
         "nombre": {"type": "string"}, "monto": {"type": "number"}, "dia": {"type": "integer", "description": "Día del mes (1-31)."}, "cuenta": _CUENTA},
         ["nombre", "monto", "dia"], solo_lectura=False)),
 }
+def t_crear(c, u, a, h):
+    return mcp_total.crear(c, u, h, str(a.get("tabla") or ""), a.get("datos"))
+
+
+def t_actualizar(c, u, a, h):
+    return mcp_total.actualizar(c, u, h, str(a.get("tabla") or ""), a.get("id"), a.get("cambios"), a.get("filtros"), bool(a.get("confirmar")))
+
+
+def t_borrar_total(c, u, a, h):
+    return mcp_total.borrar(c, u, h, str(a.get("tabla") or ""), a.get("ids", a.get("id")), bool(a.get("confirmar")))
+
+
+def t_deshacer(c, u, a, h):
+    r = c.execute("SELECT * FROM mcp_log WHERE id=?", (int(a.get("cambio_id") or 0),)).fetchone()
+    if not r or not r["deshacer"]:
+        raise ValueError("Ese cambio no existe o no se puede deshacer.")
+    if r["deshecho"]:
+        raise ValueError("Ese cambio ya se deshizo.")
+    texto = mcp_total.deshacer_foto(c, json.loads(r["deshacer"]))
+    c.execute("UPDATE mcp_log SET deshecho=1 WHERE id=?", (r["id"],))
+    c.commit()
+    return {"ok": True, "mensaje": texto}
+
+
+def t_config(c, u, a, h):
+    return mcp_total.configurar(c, str(a.get("clave") or ""), a.get("valor"))
+
+
+def t_cajitas(c, u, a, h):
+    persona, banco = _cuenta(c, u, a.get("cuenta"), h)
+    return mcp_total.configurar_cajitas(c, persona, banco, a.get("tasa_ea"), a.get("en_cajitas"))
+
+
+TOTAL = {
+    "crear": (t_crear, _tool("crear", "Crea filas en una tabla (consulta esquema para columnas y valores válidos). datos puede ser un objeto o una lista (máx. 50). "
+                             "Para gastos e ingresos del día a día prefiere registrar_movimiento.", {
+        "tabla": {"type": "string"}, "datos": {"type": ["object", "array"]}}, ["tabla", "datos"], solo_lectura=False)),
+    "actualizar": (t_actualizar, _tool("actualizar", "Cambia columnas de una fila (id) o de varias (filtros + confirmar=true, máx. 200). "
+                                       "Cambiar el nombre de una cuenta actualiza también sus movimientos y saldos.", {
+        "tabla": {"type": "string"}, "id": {"type": "integer"}, "cambios": {"type": "object"}, "filtros": {"type": "object"}, "confirmar": {"type": "boolean"}},
+        ["tabla", "cambios"], solo_lectura=False)),
+    "borrar": (t_borrar_total, _tool("borrar", "Borra filas por id (máx. 50). Exige confirmar=true, y solo después de que la persona lo confirme. Borra también lo que depende "
+                                     "(pagos de una deuda, aportes de una meta). Una cuenta con historial se archiva en vez de borrarse. Se puede deshacer.", {
+        "tabla": {"type": "string"}, "ids": {"type": "array", "items": {"type": "integer"}}, "confirmar": {"type": "boolean"}}, ["tabla", "ids", "confirmar"], solo_lectura=False)),
+    "deshacer": (t_deshacer, _tool("deshacer", "Revierte un cambio hecho con crear, actualizar o borrar usando su cambio_id.", {"cambio_id": {"type": "integer"}},
+                                   ["cambio_id"], solo_lectura=False)),
+    "configurar": (t_config, _tool("configurar", "Ajustes: nombres_familia (nombres de la familia en los bancos, uno por línea), hora_aviso (0-23), dia_extracto (1-28).", {
+        "clave": {"type": "string"}, "valor": {}}, ["clave", "valor"], solo_lectura=False)),
+    "configurar_cajitas": (t_cajitas, _tool("configurar_cajitas", "Fija la tasa E.A. de las cajitas y/o cuánto del saldo está en cajitas (cuenta Nu).", {
+        "cuenta": _CUENTA, "tasa_ea": {"type": "number"}, "en_cajitas": {"type": "number"}}, ["cuenta"], solo_lectura=False)),
+}
 _ESCRITURAS = {}      # usuario -> instantes (límite de escrituras)
 
 
@@ -380,13 +450,15 @@ def _escribe_demasiado(uid, maximo=40, ventana=600):
     return len(v) > maximo
 
 
-def _log(c, uid, nombre, args, texto, ok):
+def _log(c, uid, nombre, args, texto, ok, foto=None):
     try:
-        c.execute("INSERT INTO mcp_log(creado,user_id,herramienta,args,resultado,ok) VALUES(?,?,?,?,?,?)",
-                  (time.strftime("%Y-%m-%d %H:%M:%S"), uid, nombre, json.dumps(args, ensure_ascii=False)[:400], str(texto)[:300], 1 if ok else 0))
+        cur = c.execute("INSERT INTO mcp_log(creado,user_id,herramienta,args,resultado,ok,deshacer) VALUES(?,?,?,?,?,?,?)",
+                        (time.strftime("%Y-%m-%d %H:%M:%S"), uid, nombre, json.dumps(args, ensure_ascii=False)[:600], str(texto)[:300], 1 if ok else 0,
+                         json.dumps(foto, ensure_ascii=False, default=str) if foto else None))
         c.commit()
+        return cur.lastrowid
     except Exception:
-        pass
+        return None
 
 
 def _resp(i, resultado=None, error=None):
@@ -412,23 +484,31 @@ def procesar(msg, db, usuario, helpers):
     if metodo == "ping":
         return _resp(i, {})
     if metodo == "tools/list":
-        return _resp(i, {"tools": [t for _, t in HERRAMIENTAS.values()] + ([t for _, t in ESCRIBIR.values()] if helpers.get("escritura") else [])})
+        n = helpers.get("escritura") or 0
+        return _resp(i, {"tools": [t for _, t in HERRAMIENTAS.values()] + ([t for _, t in ESCRIBIR.values()] if n >= 1 else []) +
+                         ([t for _, t in TOTAL.values()] if n >= 2 else [])})
     if metodo == "tools/call":
         nombre, args = p.get("name"), p.get("arguments") or {}
         args = args if isinstance(args, dict) else {}
-        escribe = nombre in ESCRIBIR
+        nivel_t = 2 if nombre in TOTAL else (1 if nombre in ESCRIBIR else 0)
+        escribe = nivel_t > 0
         if nombre not in HERRAMIENTAS and not escribe:
             return _resp(i, error={"code": -32602, "message": f"Herramienta desconocida: {nombre}"})
-        if escribe and not helpers.get("escritura"):
-            return _resp(i, {"content": [{"type": "text", "text": "La escritura está desactivada. La persona puede activarla en Cuadre → Conectar con una IA."}], "isError": True})
+        if (helpers.get("escritura") or 0) < nivel_t:
+            que = "El control total" if nivel_t == 2 else "La escritura"
+            return _resp(i, {"content": [{"type": "text", "text": f"{que} está desactivado. La persona puede activarlo en Cuadre → Conectar con una IA."}], "isError": True})
         if escribe and _escribe_demasiado(usuario["id"]):
             return _resp(i, {"content": [{"type": "text", "text": "Demasiadas escrituras seguidas; espera unos minutos."}], "isError": True})
         c = db()
         try:
-            datos = (ESCRIBIR[nombre][0] if escribe else HERRAMIENTAS[nombre][0])(c, usuario, args, helpers)
-            texto = datos if isinstance(datos, str) else json.dumps(datos, ensure_ascii=False)
+            fn = TOTAL[nombre][0] if nombre in TOTAL else (ESCRIBIR[nombre][0] if nombre in ESCRIBIR else HERRAMIENTAS[nombre][0])
+            datos = fn(c, usuario, args, helpers)
+            foto = datos.pop("__deshacer__", None) if isinstance(datos, dict) else None
             if escribe:
-                _log(c, usuario["id"], nombre, args, texto, True)
+                cid = _log(c, usuario["id"], nombre, args, json.dumps(datos, ensure_ascii=False) if not isinstance(datos, str) else datos, True, foto)
+                if foto and cid and isinstance(datos, dict):
+                    datos["cambio_id"] = cid
+            texto = datos if isinstance(datos, str) else json.dumps(datos, ensure_ascii=False)
             return _resp(i, {"content": [{"type": "text", "text": texto}], "isError": False})
         except Exception as e:                       # el error se devuelve a la IA para que pueda corregir su llamada
             if escribe:

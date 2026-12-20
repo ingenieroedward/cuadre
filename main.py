@@ -214,7 +214,7 @@ def init():
     c.execute("""CREATE TABLE IF NOT EXISTS capturas(id INTEGER PRIMARY KEY, user_id INTEGER, fuente TEXT, texto TEXT, estado TEXT,
         monto REAL, descripcion TEXT, fecha TEXT, banco TEXT, mov_id INTEGER, creado TEXT)""")
     for tabla, col, defin in [("movs", "estado", "TEXT DEFAULT 'confirmado'"), ("movs", "fuente", "TEXT DEFAULT 'extracto'"),
-                              ("users", "token", "TEXT"), ("users", "mcp_token", "TEXT"), ("deudas", "origen", "TEXT DEFAULT 'manual'"),
+                              ("users", "token", "TEXT"), ("users", "mcp_token", "TEXT"), ("mcp_log", "deshacer", "TEXT"), ("mcp_log", "deshecho", "INTEGER DEFAULT 0"), ("deudas", "origen", "TEXT DEFAULT 'manual'"),
                               ("deudas", "cuotas_fact", "INTEGER DEFAULT 0"), ("deudas", "restante", "REAL"),
                               ("deudas", "tasa_mv", "REAL"), ("deudas", "clave_ext", "TEXT"),
                               ("asesor_hist", "firma", "TEXT"), ("asesor_hist", "tok_in", "INTEGER DEFAULT 0"), ("asesor_hist", "tok_out", "INTEGER DEFAULT 0"),
@@ -1259,11 +1259,30 @@ def mcp_token_de(c, user_id, nuevo=False):
 
 @app.post("/conectar/mcp/escritura")
 def mcp_escritura(request: Request, activar: str = Form("")):
+    """activar: 0 solo lectura, 1 registrar y corregir, 2 control total."""
+    user(request)
+    nivel = activar if activar in ("1", "2") else "0"
+    c = db()
+    c.execute("INSERT OR REPLACE INTO config(clave,valor) VALUES('mcp_escritura',?)", (nivel,))
+    c.commit(); c.close()
+    return volver(request, "/conectar#mcp", msg={"0": "La IA volvió a ser de solo lectura", "1": "La IA ahora puede registrar y corregir datos",
+                                                  "2": "La IA ahora tiene control total de tus datos (con deshacer)"}[nivel])
+
+
+@app.post("/conectar/mcp/deshacer/{lid}")
+def mcp_deshacer(request: Request, lid: int):
     user(request)
     c = db()
-    c.execute("INSERT OR REPLACE INTO config(clave,valor) VALUES('mcp_escritura',?)", ("1" if activar == "1" else "0",))
-    c.commit(); c.close()
-    return volver(request, "/conectar#mcp", msg="La IA ahora puede registrar y corregir datos" if activar == "1" else "La IA volvió a ser de solo lectura")
+    r = c.execute("SELECT * FROM mcp_log WHERE id=?", (lid,)).fetchone()
+    if not r or not r["deshacer"] or r["deshecho"]:
+        c.close(); return volver(request, "/conectar#mcp", err="Ese cambio ya no se puede deshacer")
+    try:
+        txt = mcp_server.mcp_total.deshacer_foto(c, json.loads(r["deshacer"]))
+        c.execute("UPDATE mcp_log SET deshecho=1 WHERE id=?", (lid,)); c.commit()
+    except Exception as e:
+        c.close(); return volver(request, "/conectar#mcp", err=f"No se pudo deshacer: {e}")
+    c.close()
+    return volver(request, "/conectar#mcp", msg=txt)
 
 
 @app.post("/conectar/mcp/regenerar")
@@ -1314,7 +1333,7 @@ def conectar(request: Request):
     u = user(request)
     c = db()
     d = dict(token=captura.token_de(c, u["id"]), mcp_token=mcp_token_de(c, u["id"]), mcp_escritura=mcp_server.escritura_activa(c), mcp_forzada=mcp_server.ESCRITURA,
-             mcp_log=c.execute("SELECT l.*, u.nombre FROM mcp_log l LEFT JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 12").fetchall(),
+             mcp_log=c.execute("SELECT l.*, u.nombre FROM mcp_log l LEFT JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 15").fetchall(),
              revisar=c.execute("SELECT * FROM capturas WHERE estado='por_revisar' ORDER BY id DESC LIMIT 20").fetchall(),
              recientes_c=c.execute("""SELECT k.*, u.nombre FROM capturas k JOIN users u ON u.id=k.user_id
                 WHERE k.estado IN ('creado','por_revisar','ignorado') ORDER BY k.id DESC LIMIT 10""").fetchall(),
