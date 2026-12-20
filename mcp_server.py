@@ -495,8 +495,8 @@ def procesar(msg, db, usuario, helpers):
         if nombre not in HERRAMIENTAS and not escribe:
             return _resp(i, error={"code": -32602, "message": f"Herramienta desconocida: {nombre}"})
         if (helpers.get("escritura") or 0) < nivel_t:
-            que = "El control total" if nivel_t == 2 else "La escritura"
-            return _resp(i, {"content": [{"type": "text", "text": f"{que} está desactivado. La persona puede activarlo en Cuadre → Conectar con una IA."}], "isError": True})
+            msg = ("El control total está desactivado" if nivel_t == 2 else "La escritura está desactivada") + ". La persona puede activarlo en Cuadre → Conectar con una IA."
+            return _resp(i, {"content": [{"type": "text", "text": msg}], "isError": True})
         if escribe and _escribe_demasiado(usuario["id"]):
             return _resp(i, {"content": [{"type": "text", "text": "Demasiadas escrituras seguidas; espera unos minutos."}], "isError": True})
         c = db()
